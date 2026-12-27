@@ -271,7 +271,21 @@ export function findUrlExpressions(rows, vars) {
 
 const TARGET_RE = /(?:^|[^A-Za-z0-9])((?:linux|darwin|macos|osx|windows|win32|freebsd)(?:[-_](?:x64|x86_64|amd64|arm64|aarch64|armv7|armv6|x86|i686|386|universal))(?:[-_](?:baseline|musl|gnu|static|msvc|vc))*)/gi;
 
+export function parseTriple(name) {
+  const m = String(name)
+    .toLowerCase()
+    .match(/(x86_64|aarch64|armv7|i686)-(?:unknown|apple|pc|linux)-(linux|darwin|windows|freebsd)(?:[-_](musl|gnu|msvc|static))?/);
+  if (!m) return null;
+  const os = OS_ALIAS[m[2]];
+  const arch = ARCH_ALIAS[m[1]];
+  if (!os || !arch) return null;
+  const variants = m[3] && m[3] !== 'gnu' && m[3] !== 'msvc' ? [m[3]] : [];
+  return { id: [os, arch, ...variants].join('-'), os, arch, variants, raw: m[0] };
+}
+
 export function normalizeTarget(token) {
+  const triple = parseTriple(token);
+  if (triple) return triple;
   const match = String(token)
     .toLowerCase()
     .match(/^([a-z]+)[-_](x86_64|aarch64|arm64|x64|amd64|armv7|armv6|i686|x86|386|universal)((?:[-_][a-z0-9]+)*)$/);
@@ -292,6 +306,8 @@ export function detectTargets(rows) {
       const t = normalizeTarget(m[1]);
       if (t && !found.has(t.id)) found.set(t.id, t);
     }
+    const triple = parseTriple(row.text);
+    if (triple && !found.has(triple.id)) found.set(triple.id, triple);
   }
   return sortTargets([...found.values()]);
 }
@@ -421,6 +437,101 @@ function inferAppName({ vars, entries, url }) {
   return null;
 }
 
+function detectGithubRepo(vars, urlExprs) {
+  for (const name of ['REPO', 'REPOSITORY', 'GITHUB_REPO', 'REPO_SLUG']) {
+    const res = vars.resolve(name, { env: {} });
+    if (res.value && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(res.value)) {
+      const [owner, repo] = res.value.split('/');
+      return { owner, repo, from: name };
+    }
+  }
+  for (const expr of urlExprs) {
+    const m = expr.expr.match(/^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/|$)/);
+    if (m && !['releases', 'sponsors', 'marketplace'].includes(m[2])) return { owner: m[1], repo: m[2], from: 'url' };
+  }
+  return null;
+}
+
+const EXTENSIONS = ['.deb', '.rpm', '.apk', '.tar.gz', '.tgz', '.tar.xz', '.tar.zst', '.zip', '.dmg', '.pkg', '.msi', '.exe', '.appimage', '.sh', '.ps1'];
+
+function extensionsMentioned(text) {
+  const lower = text.toLowerCase();
+  return EXTENSIONS.filter((ext) => lower.includes(ext));
+}
+
+function isCompanionAsset(name) {
+  return /checksum|sha256|sha512|\.sig$|\.asc$|\.pem$|hashes/i.test(name);
+}
+
+async function githubReleasePlan({ repo, vars, selected, declared, text, client, version }) {
+  const pinned = version || ['RELEASE_TAG', 'VERSION', 'TAG'].map((n) => vars.resolve(n, { env: {} }).value).find((v) => v && /^v?\d/.test(v));
+  const path = pinned ? `releases/tags/${pinned}` : 'releases/latest';
+  let release;
+  try {
+    release = await client.getJson(`https://api.github.com/repos/${repo.owner}/${repo.repo}/${path}`);
+  } catch {
+    return null;
+  }
+  if (!release || !Array.isArray(release.assets) || !release.assets.length) return null;
+
+  // Targets come from the asset names themselves, which carry the platform in every form.
+  const discovered = new Map();
+  for (const asset of release.assets) {
+    for (const token of asset.name.split(/[^A-Za-z0-9_.-]+/)) {
+      const t = normalizeTarget(token);
+      if (t && !discovered.has(t.id)) discovered.set(t.id, t);
+    }
+    const triple = parseTriple(asset.name);
+    if (triple && !discovered.has(triple.id)) discovered.set(triple.id, triple);
+  }
+  const allTargets = new Map();
+  for (const t of declared) allTargets.set(t.id, t);
+  for (const [id, t] of discovered) if (!allTargets.has(id)) allTargets.set(id, t);
+  const targetList = sortTargets([...allTargets.values()]);
+  const chosen = selected.filter((t) => allTargets.has(t.id));
+
+  const exts = extensionsMentioned(text);
+  const build = (useExtFilter) => {
+    const rows = [];
+    for (const asset of release.assets) {
+      const ids = targetList.filter((t) => matchesTarget(asset.name, t)).map((t) => t.id);
+      const companion = isCompanionAsset(asset.name);
+      if (!companion && !ids.length) continue;
+      if (!companion && useExtFilter && exts.length && !exts.some((ext) => asset.name.toLowerCase().endsWith(ext))) continue;
+      const served = companion ? chosen.map((t) => t.id) : ids.filter((id) => chosen.some((t) => t.id === id));
+      if (!served.length) continue;
+      rows.push({
+        url: asset.browser_download_url,
+        file: asset.name,
+        sha256: (asset.digest || '').replace(/^sha256:/, '') || null,
+        size: asset.size ?? null,
+        targetIds: served,
+        source: 'github-release',
+      });
+    }
+    return rows;
+  };
+
+  const dropOrphanCompanions = (rows) => {
+    const withPackage = new Set(rows.filter((r) => !isCompanionAsset(r.file)).flatMap((r) => r.targetIds));
+    return rows.filter((r) => !isCompanionAsset(r.file) || r.targetIds.some((id) => withPackage.has(id)));
+  };
+  let entries = dropOrphanCompanions(build(true));
+  const notes = [`Release ${release.tag_name} assets read from the GitHub API.`];
+  const hasPackage = entries.some((e) => !isCompanionAsset(e.file));
+  if (!hasPackage) {
+    entries = dropOrphanCompanions(build(false));
+    if (entries.some((e) => !isCompanionAsset(e.file))) {
+      notes.push(`This release has no ${exts.length ? exts.join('/') : 'package'} asset; showing every asset that matches the selected targets.`);
+    }
+  }
+  if (!entries.length) {
+    notes.push(`Release ${release.tag_name} has no asset matching the selected targets.`);
+    return { appName: repo.repo, declaredTargets: targetList, selectedTargets: chosen, entries: [], notes, version: release.tag_name };
+  }
+  return { appName: repo.repo, declaredTargets: targetList, selectedTargets: chosen, entries, notes, version: release.tag_name };
+}
+
 function defaultNet() {
   return {
     async getJson(url) {
@@ -518,6 +629,14 @@ export async function resolvePlan({ text, url = '', targets, net, version, app }
     };
   }
 
+  // 1b. A script that installs from a GitHub repository's releases: ask the API for the
+  // real asset list instead of guessing file names from templates.
+  const repo = detectGithubRepo(vars, urlExprs);
+  if (repo && /\/releases\b/.test(text)) {
+    const apiPlan = await githubReleasePlan({ repo, vars, selected, declared, text, client, version });
+    if (apiPlan) return { kind, appName: apiPlan.appName || appName, notes, urlExpressions: urlExprs, ...apiPlan };
+  }
+
   // 2. Generic: expand each URL expression per selected target.
   const byUrl = new Map();
   const assign = (url, entry, target) => {
@@ -558,7 +677,7 @@ export async function resolvePlan({ text, url = '', targets, net, version, app }
             const release = await client.getJson(`https://api.github.com/repos/${gh.owner}/${gh.repo}/releases/latest`);
             const tag = release?.tag_name;
             if (tag) {
-              env.version = String(tag).replace(/^v/, '');
+              env.version = String(tag);
               const asset = (release.assets || []).find((a) => matchesTarget(a.name, target));
               if (asset) {
                 candidate = asset.browser_download_url;

@@ -1,4 +1,4 @@
-import { detectKind, scanLines, detectTargets, resolvePlan, sortTargets } from './lib/analyze.js';
+import { detectKind, scanLines, detectTargets, resolvePlan, sortTargets, normalizeTarget } from './lib/analyze.js';
 import { buildZip } from './lib/zip.js';
 import { sha256Hex, humanSize } from './lib/hash.js';
 import { inspectArchive } from './lib/archive.js';
@@ -132,9 +132,14 @@ async function analyzeFrom(url, pastedText) {
     const declared = detectTargets(rows);
     const guess = platformGuess();
     state.selected = new Set();
+    // Prefer this browser's platform. It may not appear in the script text at all (a shell script
+    // that reads its release assets from an API only mentions one or two), so select it anyway and
+    // let resolve() fall back if the script really ships nothing for it.
     const preset = declared.find((t) => t.id === guess);
-    if (preset) state.selected.add(preset.id);
-    else if (declared.length) state.selected.add(declared[0].id);
+    const first = preset || (declared.length ? declared[0] : null);
+    if (guess && !declared.length) state.selected.add(guess);
+    else if (first) state.selected.add(first.id);
+    else if (guess) state.selected.add(guess);
     setStatus(el.status, `${kind === 'powershell' ? 'PowerShell' : 'Shell'} script, ${text.length.toLocaleString()} bytes, ${declared.length} target(s) detected.`, 'ok');
     await resolve();
   } catch (err) {
@@ -159,8 +164,13 @@ async function resolve() {
   for (const t of [...detected, ...previous]) merged.set(t.id, t);
   const available = sortTargets([...merged.values()]);
   if (!state.selected.size && available.length) state.selected.add(available[0].id);
-  const chosen = selectedTargetObjects(available);
-  const plan = await resolvePlan({
+  // A selected target can be missing from what the script text declares (for example when the
+  // platform comes from the browser but the script only mentions another one). Resolve it anyway;
+  // the plan may bring its own target list back.
+  let chosen = [...state.selected]
+    .map((id) => available.find((t) => t.id === id) || normalizeTarget(id))
+    .filter(Boolean);
+  let plan = await resolvePlan({
     text: state.script.text,
     url: state.script.url,
     targets: chosen,
@@ -168,6 +178,24 @@ async function resolve() {
     version: state.version,
     app: null,
   });
+  // Nothing for the selected target, but the script does declare others (a platform that only
+  // ships for one OS): fall back once to this browser's platform, else the first declared one.
+  if (!plan.entries.length && plan.declaredTargets.length) {
+    const guess = platformGuess();
+    const pick = plan.declaredTargets.find((t) => t.id === guess) || plan.declaredTargets[0];
+    if (pick && !chosen.some((t) => t.id === pick.id)) {
+      chosen = [pick];
+      state.selected = new Set([pick.id]);
+      plan = await resolvePlan({
+        text: state.script.text,
+        url: state.script.url,
+        targets: chosen,
+        net,
+        version: state.version,
+        app: null,
+      });
+    }
+  }
   state.plan = plan;
   for (const t of plan.declaredTargets) {
     if (!merged.has(t.id)) {
@@ -178,7 +206,7 @@ async function resolve() {
   sortTargets(available);
   if (!state.selected.size && available.length) state.selected.add(available[0].id);
   plan.declaredTargets = available;
-  plan.selectedTargets = selectedTargetObjects(available);
+  plan.selectedTargets = chosen.filter((t) => available.some((a) => a.id === t.id));
   if (plan.version && !state.version) {
     state.version = plan.version;
     el.version.value = plan.version;

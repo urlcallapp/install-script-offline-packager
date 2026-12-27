@@ -196,7 +196,7 @@ export function buildPsInstaller({ target, files, tool, version, baseName }) {
   lines.push(`param([string]$Dest = "$env:LOCALAPPDATA\\Programs\\${safeName(tool || 'tool', 'tool').replace(/\\.exe$/i, '')}")`);
   lines.push('$ErrorActionPreference = "Stop"');
   lines.push('$here = Split-Path -Parent $MyInvocation.MyCommand.Path');
-  lines.push('function Test-Package($path, $want) {');
+  lines.push('function Confirm-BundleFile($path, $want) {');
   lines.push('  if (-not (Test-Path -LiteralPath $path)) { throw "missing file: $path" }');
   lines.push('  if (-not $want) { Write-Warning "no checksum published for $path"; return }');
   lines.push('  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower()');
@@ -210,7 +210,7 @@ export function buildPsInstaller({ target, files, tool, version, baseName }) {
     const pkg = `(Join-Path $here ${psQuote(file.path.replace(/\//g, '\\'))})`;
     const kind = file.archive || (file.path.endsWith('.tgz') ? 'tgz' : file.path.endsWith('.zip') ? 'zip' : 'raw');
     lines.push(`  # ${file.path}`);
-    lines.push(`  Test-Package ${pkg} ${psQuote(file.sha256 || '')}`);
+    lines.push(`  Confirm-BundleFile ${pkg} ${psQuote(file.sha256 || '')}`);
     const binName = file.bin ? safeName(file.bin.split('/').pop()) : null;
     if (kind === 'raw') {
       const name = safeName((file.bin || file.path).split('/').pop());
@@ -318,10 +318,20 @@ export function buildFetchPs1(manifest, baseName) {
   lines.push('# missing, verifies its SHA-256, then writes the full ZIP next to this folder.');
   lines.push('$ErrorActionPreference = "Stop"');
   lines.push('$ProgressPreference = "SilentlyContinue"');
+  lines.push('try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}');
   lines.push('$here = Split-Path -Parent $MyInvocation.MyCommand.Path');
   lines.push(`$out = Join-Path (Split-Path -Parent $here) "${baseName}-offline.zip"`);
   lines.push('function Get-Sha256($path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower() }');
-  lines.push('function Get-Package($rel, $url, $want) {');
+  lines.push('function Save-Download($url, $target) {');
+  lines.push('  if (Get-Command curl.exe -ErrorAction SilentlyContinue) {');
+  lines.push('    & curl.exe -fL --retry 3 --retry-delay 2 -o $target $url');
+  lines.push('    if ($LASTEXITCODE -ne 0) { throw "download failed (curl exit $LASTEXITCODE): $url" }');
+  lines.push('    return');
+  lines.push('  }');
+  lines.push('  try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $target }');
+  lines.push('  catch { throw "download failed: $url - $($_.Exception.Message)" }');
+  lines.push('}');
+  lines.push('function Get-BundleFile($rel, $url, $want) {');
   lines.push('  $dest = Join-Path $here $rel');
   lines.push('  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null');
   lines.push('  if (Test-Path -LiteralPath $dest) {');
@@ -329,12 +339,12 @@ export function buildFetchPs1(manifest, baseName) {
   lines.push('    Write-Host "checksum mismatch on the existing file, fetching again: $rel"');
   lines.push('  }');
   lines.push('  Write-Host "fetching $url"');
-  lines.push('  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$dest.part"');
+  lines.push('  Save-Download $url "$dest.part"');
   lines.push('  Move-Item -LiteralPath "$dest.part" -Destination $dest -Force');
   lines.push('  if ($want -and (Get-Sha256 $dest) -ne $want.ToLower()) { throw "checksum mismatch: $rel" }');
   lines.push('}');
   for (const file of files) {
-    lines.push(`Get-Package ${psQuote(file.path.replace(/\//g, '\\'))} ${psQuote(file.url)} ${psQuote(file.sha256 || '')}`);
+    lines.push(`Get-BundleFile ${psQuote(file.path.replace(/\//g, '\\'))} ${psQuote(file.url)} ${psQuote(file.sha256 || '')}`);
   }
   lines.push('foreach ($f in @(');
   for (const file of files) lines.push(`  ${psQuote(file.path.replace(/\//g, '\\'))},`);
@@ -380,6 +390,21 @@ function base64Lines(bytes) {
 
 // One script that builds the whole bundle: it carries the bundle skeleton inside itself,
 // downloads the packages, verifies every checksum and writes <name>-offline.zip.
+// The installers are per target: a Windows target gets install-<id>.ps1, every other target
+// install-<id>.sh, whichever shell built the bundle. Say exactly what to run for each one.
+function installHints(manifest) {
+  const out = [];
+  for (const target of manifest.targets || []) {
+    if (!target.files || !target.files.length) continue;
+    if (target.os === 'windows') {
+      out.push(`  ${target.id}: powershell -ExecutionPolicy Bypass -File {DIR}/install-${target.id}.ps1`);
+    } else {
+      out.push(`  ${target.id}: sh {DIR}/install-${target.id}.sh [destination directory]`);
+    }
+  }
+  return out;
+}
+
 export async function buildMakeSh({ manifest, baseName, scriptBytes, scriptName, entries }) {
   const skeletonManifest = {
     ...manifest,
@@ -452,7 +477,8 @@ export async function buildMakeSh({ manifest, baseName, scriptBytes, scriptName,
   lines.push('  echo "zip or python3 is required to write the archive" >&2; exit 1');
   lines.push('fi');
   lines.push('echo "bundle: $OUT"');
-  lines.push('echo "install on the offline machine: sh $name/install-<target>.sh"');
+  lines.push('echo "install on the offline machine:"');
+  for (const line of installHints(manifest)) lines.push(`echo "${line.replace('{DIR}', '$name')}"`);
   lines.push('');
   lines.push('exit 0');
   lines.push('__PAYLOAD__');
@@ -482,6 +508,7 @@ export async function buildMakePs1({ manifest, baseName, scriptBytes, scriptName
   lines.push('# 3. verifies each SHA-256, 4. writes ' + baseName + '-offline.zip');
   lines.push('$ErrorActionPreference = "Stop"');
   lines.push('$ProgressPreference = "SilentlyContinue"');
+  lines.push('try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}');
   lines.push('$here = Split-Path -Parent $MyInvocation.MyCommand.Path');
   lines.push(`$dir = Join-Path $here "${baseName}"`);
   lines.push(`$out = Join-Path $here "${baseName}-offline.zip"`);
@@ -498,21 +525,31 @@ export async function buildMakePs1({ manifest, baseName, scriptBytes, scriptName
   lines.push('Expand-Archive -LiteralPath $kit -DestinationPath $here -Force');
   lines.push('Remove-Item -LiteralPath $kit -Force');
   lines.push('function Get-Sha256($path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower() }');
-  lines.push('function Get-Package($rel, $url, $want) {');
+  lines.push('function Save-Download($url, $target) {');
+  lines.push('  if (Get-Command curl.exe -ErrorAction SilentlyContinue) {');
+  lines.push('    & curl.exe -fL --retry 3 --retry-delay 2 -o $target $url');
+  lines.push('    if ($LASTEXITCODE -ne 0) { throw "download failed (curl exit $LASTEXITCODE): $url" }');
+  lines.push('    return');
+  lines.push('  }');
+  lines.push('  try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $target }');
+  lines.push('  catch { throw "download failed: $url - $($_.Exception.Message)" }');
+  lines.push('}');
+  lines.push('function Get-BundleFile($rel, $url, $want) {');
   lines.push('  $dest = Join-Path $dir $rel');
   lines.push('  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null');
   lines.push('  Write-Host "fetching $rel"');
-  lines.push('  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$dest.part"');
+  lines.push('  Save-Download $url "$dest.part"');
   lines.push('  Move-Item -LiteralPath "$dest.part" -Destination $dest -Force');
   lines.push('  if ($want -and (Get-Sha256 $dest) -ne $want.ToLower()) { throw "checksum mismatch: $rel" }');
   lines.push('}');
   for (const file of files) {
-    lines.push(`Get-Package ${psQuote(file.path.replace(/\//g, '\\'))} ${psQuote(file.url)} ${psQuote(file.sha256 || '')}`);
+    lines.push(`Get-BundleFile ${psQuote(file.path.replace(/\//g, '\\'))} ${psQuote(file.url)} ${psQuote(file.sha256 || '')}`);
   }
   lines.push('if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }');
   lines.push('Compress-Archive -Path $dir -DestinationPath $out -CompressionLevel Optimal');
   lines.push('Write-Host "bundle: $out"');
-  lines.push('Write-Host "install on the offline machine: powershell -ExecutionPolicy Bypass -File $dir/install-<target>.ps1"');
+  lines.push('Write-Host "install on the offline machine:"');
+  for (const line of installHints(manifest)) lines.push(`Write-Host "${line.replace('{DIR}', '$dir')}"`);
   lines.push('');
   return lines.join('\n');
 }

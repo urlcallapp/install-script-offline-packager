@@ -262,6 +262,30 @@ try {
     ok(/linux-x64/.test(tbRows[0].url), tbRows[0].url);
   });
 
+  // a GitHub-release installer whose file names are only known at runtime
+  console.log('browser: openshell (pasted script)');
+  const osSource = await (await fetch('https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh')).text();
+  await evaluate(`document.getElementById('paste').value = ${JSON.stringify(osSource)}; document.getElementById('analyzePaste').click();`);
+  await waitFor(async () => {
+    const text = await evaluate('document.getElementById("status").textContent');
+    return /target\(s\) detected|file\(s\) for/.test(text) ? text : null;
+  }, 60000, 'openshell analysis');
+  const osChips = await evaluate(`[...document.querySelectorAll('.target')].map((el) => el.textContent.trim())`);
+  step('openshell targets come from the release assets', () => {
+    ok(osChips.includes('linux-x64'), osChips.join(','));
+    ok(osChips.includes('linux-arm64'), osChips.join(','));
+    ok(osChips.includes('darwin-arm64'), osChips.join(','));
+  });
+  const osVersion = await evaluate('document.getElementById("version").value');
+  step('openshell shows the release tag', () => ok(/^v\d+\.\d+\.\d+/.test(osVersion), osVersion));
+  const osRows = await waitFor(async () => {
+    const rows = await evaluate(`[...document.querySelectorAll('#plan tbody tr')].map((tr) => tr.children[1].title)`);
+    return rows.length ? rows : null;
+  }, 60000, 'openshell plan');
+  step('every row is a real release asset', () => ok(osRows.every((u) => u.includes('/releases/download/')), osRows.join(' ')));
+  step('no Homebrew formula in a Linux plan', () => ok(!osRows.some((u) => u.endsWith('.rb')), osRows.join(' ')));
+  step('no darwin asset in a Linux plan', () => ok(!osRows.some((u) => /darwin|apple/.test(u)), osRows.join(' ')));
+
   // a host without CORS is reported, not faked
   console.log('browser: CORS failure is reported');
   await evaluate(`document.getElementById('url').value = 'https://opencode.ai/install'; document.getElementById('analyze').click();`);
