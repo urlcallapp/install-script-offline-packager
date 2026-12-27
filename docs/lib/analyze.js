@@ -363,6 +363,15 @@ function githubReleaseFromUrl(url) {
 
 // A .deb or .rpm carries its platform in package-manager spelling (_amd64.deb, .x86_64.rpm) and
 // never says "linux" anywhere, so the usual OS token test misses it.
+// A checksum sidecar that names an OS belongs to that OS, not to every target in the plan.
+function companionOs(name) {
+  const l = String(name).toLowerCase();
+  if (/windows|win32|win64|\.exe\b/.test(l)) return 'windows';
+  if (/darwin|macos|osx|apple/.test(l)) return 'darwin';
+  if (/linux/.test(l)) return 'linux';
+  return null;
+}
+
 export function packageTarget(name) {
   const lower = String(name).toLowerCase();
   const m = lower.match(/_([a-z0-9]+)\.deb$/) || lower.match(/\.([a-z0-9_]+)\.rpm$/);
@@ -510,6 +519,10 @@ async function githubReleasePlan({ repo, vars, selected, declared, text, client,
     for (const asset of release.assets) {
       const ids = targetList.filter((t) => matchesTarget(asset.name, t)).map((t) => t.id);
       const companion = isCompanionAsset(asset.name);
+      if (companion) {
+        const os = companionOs(asset.name);
+        if (os && !chosen.some((t) => t.os === os)) continue;
+      }
       if (!companion && !ids.length) continue;
       if (!companion && useExtFilter && exts.length && !exts.some((ext) => asset.name.toLowerCase().endsWith(ext))) continue;
       const served = companion ? chosen.map((t) => t.id) : ids.filter((id) => chosen.some((t) => t.id === id));
