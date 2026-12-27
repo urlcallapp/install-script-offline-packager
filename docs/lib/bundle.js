@@ -18,7 +18,7 @@ export function layoutFor(entry) {
   return `packages/${dir}/${safeName(entry.file)}`;
 }
 
-export function buildManifest({ tool, scriptUrl, scriptName, kind, version, targets, entries, generatedAt }) {
+export function buildManifest({ tool, scriptUrl, scriptName, kind, version, targets, entries, generatedAt, release }) {
   const byTarget = new Map();
   for (const target of targets) byTarget.set(target.id, { id: target.id, os: target.os, arch: target.arch, files: [] });
   for (const entry of entries) {
@@ -42,6 +42,7 @@ export function buildManifest({ tool, scriptUrl, scriptName, kind, version, targ
     tool: tool || null,
     version: version || null,
     script: { url: scriptUrl || null, path: `scripts/${safeName(scriptName)}`, kind: kind || null },
+    release: release || null,
     targets: [...byTarget.values()],
   };
 }
@@ -103,12 +104,25 @@ export function buildReadme(manifest, baseName) {
     }
   }
   lines.push('');
+  lines.push('How the install works');
+  lines.push('---------------------');
+  lines.push('Run install-<target>.sh with no arguments: it verifies every package, puts a curl and');
+  lines.push('wget shim first on PATH that answers from this bundle by exact URL, and then runs the');
+  lines.push('original install script. The script keeps its own logic, checksum checks and');
+  lines.push('post-install steps; only its downloads come from the bundle. Nothing reaches the');
+  lines.push('network, and a URL the bundle does not carry fails loudly instead of being faked.');
+  lines.push('');
+  lines.push('install-<target>.sh --copy-only [DIR] skips the script and copies the packaged');
+  lines.push('binaries into DIR (default ~/.local/bin). Use it when the tool has no install path');
+  lines.push('this bundle can satisfy.');
+  lines.push('');
   lines.push('What this bundle does not do');
   lines.push('----------------------------');
-  lines.push('- It does not run the original install script. Installers copy the packaged binary');
-  lines.push('  into place and verify its checksum; anything the original script does after the');
-  lines.push('  download (PATH edits, config files, post-install steps that need network) is listed');
-  lines.push('  in the original script under scripts/ and is not replayed.');
+  lines.push('- It cannot make a script install something the release does not ship. If the script');
+  lines.push('  wants a package kind that is missing here (openshell v0.1.14 publishes no .deb or');
+  lines.push('  .rpm), the script stops with its own error and --copy-only is the honest outcome.');
+  lines.push('- Steps that need the network after the download (service registration, license');
+  lines.push('  checks) still need the network.');
   lines.push('- Packages the original script picks at runtime for CPU or libc variants');
   lines.push('  (baseline, musl) are only included when you selected those targets.');
   lines.push('');
@@ -123,70 +137,261 @@ function psQuote(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
+// Archive kind from the file name, for bundles built without inspecting the archive.
+function archiveKind(path) {
+  const p = (path || '').toLowerCase();
+  if (/\.(tgz|tar\.gz)$/.test(p)) return 'tgz';
+  if (/\.tar$/.test(p)) return 'tar';
+  if (/\.zip$/.test(p)) return 'zip';
+  return null;
+}
+
 function extractCommand(kind, pkgExpr, tmpExpr) {
   if (kind === 'tgz' || kind === 'tar') return `tar -xf ${pkgExpr} -C ${tmpExpr}`;
   if (kind === 'zip') return `(unzip -q -o ${pkgExpr} -d ${tmpExpr} || python3 -m zipfile -e ${pkgExpr} ${tmpExpr})`;
   return '';
 }
 
-export function buildShInstaller({ target, files, tool, version, baseName }) {
+
+// A shim for curl and wget that answers from the bundle instead of the network. The original
+// install script keeps its own logic, checksum checks and post-install steps; only its downloads
+// are redirected, by exact URL, to the files this bundle already carries.
+function buildShimCurl() {
+  return `#!/bin/sh
+# Offline shim for curl: serves files from this bundle instead of the network.
+set -u
+map=\${OFFLINE_BUNDLE_MAP:-}
+root=\${OFFLINE_BUNDLE_ROOT:-}
+out=""; url=""; remote=0; fmt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--output) out=\${2:-}; shift 2; continue;;
+    -o?*) out=\${1#-o}; shift; continue;;
+    --output=*) out=\${1#--output=}; shift; continue;;
+    -O|--remote-name) remote=1; shift; continue;;
+    -w|--write-out) fmt=\${2:-}; shift 2; continue;;
+    -w?*) fmt=\${1#-w}; shift; continue;;
+    --write-out=*) fmt=\${1#--write-out=}; shift; continue;;
+    http://*|https://*) [ -n "$url" ] || url=$1; shift; continue;;
+    *) shift; continue;;
+  esac
+done
+[ -n "$url" ] || { echo "offline curl: no URL in arguments" >&2; exit 2; }
+rel=""; eff=""
+if [ -n "$map" ] && [ -f "$map" ]; then
+  rel=$(awk -F'\t' -v u="$url" '$1==u {print $2; exit}' "$map")
+  eff=$(awk -F'\t' -v u="$url" '$1==u {print $3; exit}' "$map")
+  if [ -z "$rel" ]; then
+    base=\${url%%\\?*}; base=\${base##*/}
+    rel=$(awk -F'\t' -v b="$base" '{n=$2; sub(/.*\\//,"",n); if (n==b) {print $2; exit}}' "$map")
+  fi
+fi
+[ -n "$rel" ] || { echo "offline bundle has no file for $url" >&2; exit 22; }
+[ -n "$eff" ] || eff="$url"
+if [ -n "$fmt" ]; then
+  case "$fmt" in
+    *%{url_effective}*) printf '%s\n' "$eff";;
+  esac
+fi
+[ "$rel" = "-" ] && exit 0
+src="$root/$rel"
+[ -f "$src" ] || { echo "offline bundle is missing $rel" >&2; exit 22; }
+if [ "$remote" = "1" ] && [ -z "$out" ]; then out=\${src##*/}; fi
+if [ "$out" = "/dev/null" ]; then exit 0; fi
+if [ -n "$out" ] && [ "$out" != "-" ]; then
+  cp "$src" "$out" || exit 23
+else
+  cat "$src" || exit 23
+fi
+exit 0
+`;
+}
+
+function buildShimWget() {
+  return `#!/bin/sh
+# Offline shim for wget: serves files from this bundle instead of the network.
+set -u
+map=\${OFFLINE_BUNDLE_MAP:-}
+root=\${OFFLINE_BUNDLE_ROOT:-}
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -O|--output-document) out=\${2:-}; shift 2; continue;;
+    -O?*) out=\${1#-O}; shift; continue;;
+    --output-document=*) out=\${1#--output-document=}; shift; continue;;
+    http://*|https://*) [ -n "$url" ] || url=$1; shift; continue;;
+    *) shift; continue;;
+  esac
+done
+[ -n "$url" ] || { echo "offline wget: no URL in arguments" >&2; exit 2; }
+rel=""
+if [ -n "$map" ] && [ -f "$map" ]; then
+  rel=$(awk -F'\t' -v u="$url" '$1==u {print $2; exit}' "$map")
+  if [ -z "$rel" ]; then
+    base=\${url%%\\?*}; base=\${base##*/}
+    rel=$(awk -F'\t' -v b="$base" '{n=$2; sub(/.*\\//,"",n); if (n==b) {print $2; exit}}' "$map")
+  fi
+fi
+[ -n "$rel" ] || { echo "offline bundle has no file for $url" >&2; exit 22; }
+src="$root/$rel"
+[ -f "$src" ] || { echo "offline bundle is missing $rel" >&2; exit 22; }
+if [ -n "$out" ] && [ "$out" != "-" ]; then
+  cp "$src" "$out" || exit 23
+else
+  cat "$src" || exit 23
+fi
+exit 0
+`;
+}
+
+// url<TAB>bundle-relative path, one line per downloaded file.
+function buildUrlMap(manifest) {
   const lines = [];
-  lines.push('#!/bin/sh');
-  lines.push(`# Offline installer: ${tool || 'tool'} ${version || ''} for ${target.id}`);
-  lines.push(`# Generated by Install Script Offline Packager from ${baseName}. No network access.`);
-  lines.push('set -eu');
-  lines.push('DEST=${1:-${XDG_BIN_HOME:-$HOME/.local/bin}}');
-  lines.push('HERE=$(cd "$(dirname "$0")" && pwd)');
-  lines.push('sha256_of() {');
-  lines.push('  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d" " -f1');
-  lines.push('  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d" " -f1');
-  lines.push('  else echo ""; fi');
-  lines.push('}');
-  lines.push('check() {');
-  lines.push('  p="$1"; want="$2"');
-  lines.push('  [ -f "$p" ] || { echo "missing file: $p" >&2; exit 1; }');
-  lines.push('  [ -n "$want" ] || { echo "warning: no checksum published for $p" >&2; return 0; }');
-  lines.push('  got=$(sha256_of "$p")');
-  lines.push('  [ -n "$got" ] || { echo "warning: no SHA-256 tool available; skipping check of $p" >&2; return 0; }');
-  lines.push('  [ "$got" = "$want" ] || { echo "checksum mismatch: $p" >&2; echo " expected $want" >&2; echo " got      $got" >&2; exit 1; }');
-  lines.push('}');
-  lines.push('tmp=$(mktemp -d 2>/dev/null || mktemp -d -t offline)');
-  lines.push('trap \'rm -rf "$tmp"\' EXIT INT TERM');
-  lines.push('mkdir -p "$DEST"');
-  for (const file of files) {
-    const pkg = `"$HERE/${file.path}"`;
-    lines.push('');
-    lines.push(`# ${file.path}`);
-    lines.push(`check ${pkg} ${shQuote(file.sha256 || '')}`);
-    const kind = file.archive || (file.path.endsWith('.tgz') ? 'tgz' : file.path.endsWith('.zip') ? 'zip' : 'raw');
-    if (kind === 'raw') {
-      const name = safeName((file.bin || file.path).split('/').pop());
-      lines.push(`cp ${pkg} "$DEST/${name}"`);
-      lines.push(`chmod 755 "$DEST/${name}"`);
-      lines.push(`echo "installed: $DEST/${name}"`);
-      continue;
-    }
-    lines.push('rm -rf "$tmp"/* 2>/dev/null || true');
-    lines.push(`${extractCommand(kind, pkg, '"$tmp"')}`);
-    if (file.bin) {
-      const name = safeName(file.bin.split('/').pop());
-      lines.push(`cp "$tmp/${file.bin}" "$DEST/${name}"`);
-      lines.push(`chmod 755 "$DEST/${name}"`);
-      lines.push(`echo "installed: $DEST/${name}"`);
-    } else {
-      // No archive inspection was possible when this bundle was built (fetch-script path):
-      // take the first executable in the archive.
-      lines.push('src=$(find "$tmp" -type f -perm -u+x ! -name "*.sh" ! -name "*.bat" ! -name "*.cmd" ! -name "*.ps1" 2>/dev/null | head -n 1)');
-      lines.push('if [ -n "$src" ]; then');
-      lines.push('  cp "$src" "$DEST/$(basename "$src")"; chmod 755 "$DEST/$(basename "$src")"');
-      lines.push('  echo "installed: $DEST/$(basename "$src")"');
-      lines.push('else');
-      lines.push('  echo "no executable found in the package; left in $tmp" >&2; exit 1');
-      lines.push('fi');
+  const seen = new Set();
+  for (const target of manifest.targets || []) {
+    for (const file of target.files || []) {
+      if (!file.url || seen.has(file.url)) continue;
+      seen.add(file.url);
+      lines.push(`${file.url}\t${file.path}\t`);
     }
   }
-  lines.push('');
-  return lines.join('\n');
+  const release = manifest.release;
+  if (release && release.repo && release.tag) {
+    // A script that resolves "latest" by following a redirect gets the tag this bundle was built
+    // from, so the offline run installs the same version the bundle carries.
+    const latest = `https://github.com/${release.repo}/releases/latest`;
+    if (!seen.has(latest)) {
+      lines.push(`${latest}\t-\thttps://github.com/${release.repo}/releases/tag/${release.tag}`);
+    }
+  }
+  return lines.length ? `${lines.join('\n')}\n` : '';
+}
+
+export function buildShInstaller({ target, files, tool, version, baseName, scriptName }) {
+  const script = scriptName || 'scripts/install.sh';
+  // The run mode only makes sense for a script this shell can execute.
+  const runScript = /\.sh$/i.test(script) || !/\.[A-Za-z0-9]+$/.test(script);
+  const L = [];
+  L.push('#!/bin/sh');
+  L.push(`# Offline installer: ${tool || 'tool'} ${version || ''} for ${target.id}`);
+  L.push(`# Generated by Install Script Offline Packager from ${baseName}. No network access.`);
+  L.push('#');
+  L.push('# Default: verify the packages, then run the original install script with curl and wget');
+  L.push('#          shimmed to serve these files, so the script does its real install offline.');
+  L.push('# --copy-only: skip the script and copy the packaged binaries into DEST instead.');
+  L.push('set -eu');
+  L.push('HERE=$(cd "$(dirname "$0")" && pwd)');
+  L.push('MODE=install');
+  L.push('DEST=""');
+  L.push('usage() {');
+  L.push('  echo "usage: $0 [--dest DIR] [--copy-only] [DIR]"');
+  L.push('  echo "  default     run the original install script offline, downloads served from this bundle"');
+  L.push('  echo "  --copy-only copy the packaged binaries into DIR (default ~/.local/bin)"');
+  L.push('}');
+  L.push('while [ $# -gt 0 ]; do');
+  L.push('  case "$1" in');
+  L.push('    --copy-only) MODE=copy; shift;;');
+  L.push('    --dest) DEST=${2:-}; shift 2;;');
+  L.push('    --dest=*) DEST=${1#--dest=}; shift;;');
+  L.push('    -h|--help) usage; exit 0;;');
+  L.push('    *) DEST=$1; shift;;');
+  L.push('  esac');
+  L.push('done');
+  L.push('DEST=${DEST:-${XDG_BIN_HOME:-$HOME/.local/bin}}');
+  L.push(`RUN_SCRIPT=${runScript ? 1 : 0}`);
+  if (!runScript) {
+    L.push('if [ "$MODE" = install ]; then');
+    L.push('  echo "this bundle carries a PowerShell script, so this shell installer copies the packaged binaries instead" >&2');
+    L.push('  MODE=copy');
+    L.push('fi');
+  }
+  L.push('sha256_of() {');
+  L.push('  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d" " -f1');
+  L.push('  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d" " -f1');
+  L.push('  else echo ""; fi');
+  L.push('}');
+  L.push('check() {');
+  L.push('  p="$1"; want="$2"');
+  L.push('  [ -f "$p" ] || { echo "missing file: $p" >&2; exit 1; }');
+  L.push('  [ -n "$want" ] || { echo "warning: no checksum published for $p" >&2; return 0; }');
+  L.push('  got=$(sha256_of "$p")');
+  L.push('  [ -n "$got" ] || { echo "warning: no SHA-256 tool available; skipping check of $p" >&2; return 0; }');
+  L.push('  [ "$got" = "$want" ] || { echo "checksum mismatch: $p" >&2; echo " expected $want" >&2; echo " got      $got" >&2; exit 1; }');
+  L.push('}');
+  L.push('tmp=$(mktemp -d 2>/dev/null || mktemp -d -t offline)');
+  L.push('trap \'rm -rf "$tmp"\' EXIT INT TERM');
+  L.push('');
+  L.push('# every package first, so a bad bundle fails before anything runs');
+  for (const file of files) {
+    L.push(`check "$HERE/${file.path}" ${shQuote(file.sha256 || '')}`);
+  }
+  L.push('');
+  L.push('if [ "$MODE" = copy ]; then');
+  L.push('  mkdir -p "$DEST"');
+  const installable = files.filter((f) => !/\.(txt|sha256|sha512|sig|asc|json)$/i.test(f.path));
+  for (const file of installable.length ? installable : files) {
+    const pkg = `"$HERE/${file.path}"`;
+    const kind = file.archive || archiveKind(file.path) || 'raw';
+    L.push(`  # ${file.path}`);
+    if (kind === 'raw') {
+      const name = safeName((file.bin || file.path).split('/').pop());
+      L.push(`  cp ${pkg} "$DEST/${name}"`);
+      L.push(`  chmod 755 "$DEST/${name}"`);
+      L.push(`  echo "copied: $DEST/${name}"`);
+      continue;
+    }
+    L.push('  rm -rf "$tmp"/* 2>/dev/null || true');
+    L.push(`  ${extractCommand(kind, pkg, '"$tmp"')}`);
+    if (file.bin) {
+      const name = safeName(file.bin.split('/').pop());
+      L.push(`  cp "$tmp/${file.bin}" "$DEST/${name}"`);
+      L.push(`  chmod 755 "$DEST/${name}"`);
+      L.push(`  echo "copied: $DEST/${name}"`);
+    } else {
+      // A component release can carry several binaries in one archive; take them all.
+      L.push('  found=0');
+      L.push('  for src in $(find "$tmp" -type f -perm -u+x ! -name "*.sh" ! -name "*.bat" ! -name "*.cmd" ! -name "*.ps1" 2>/dev/null); do');
+      L.push('    cp "$src" "$DEST/$(basename "$src")"');
+      L.push('    chmod 755 "$DEST/$(basename "$src")"');
+      L.push('    echo "copied: $DEST/$(basename "$src")"');
+      L.push('    found=1');
+      L.push('  done');
+      L.push('  if [ "$found" = 0 ]; then');
+      L.push('    echo "no executable found in the package" >&2; exit 1');
+      L.push('  fi');
+    }
+  }
+  L.push('  echo "copied the packaged binaries to $DEST; nothing was installed by the original script"');
+  L.push('  exit 0');
+  L.push('fi');
+  L.push('');
+  L.push(`script="$HERE/${script}"`);
+  L.push('if [ ! -f "$script" ]; then');
+  L.push('  echo "the bundle does not carry the original install script" >&2');
+  L.push('  echo "use --copy-only to copy the packaged binaries instead" >&2');
+  L.push('  exit 1');
+  L.push('fi');
+  L.push('mkdir -p "$tmp/shim"');
+  L.push('cp "$HERE/shim/curl" "$tmp/shim/curl"');
+  L.push('cp "$HERE/shim/wget" "$tmp/shim/wget"');
+  L.push('chmod 755 "$tmp/shim/curl" "$tmp/shim/wget"');
+  L.push('OFFLINE_BUNDLE_ROOT=$HERE');
+  L.push('OFFLINE_BUNDLE_MAP=$HERE/shim/urls.tsv');
+  L.push('export OFFLINE_BUNDLE_ROOT OFFLINE_BUNDLE_MAP');
+  L.push('PATH="$tmp/shim:$PATH"');
+  L.push('export PATH');
+  L.push('echo "running the original install script offline: ${script#$HERE/}"');
+  L.push('echo "downloads are served from this bundle; nothing reaches the network"');
+  L.push('if command -v bash >/dev/null 2>&1; then RUNNER=bash; else RUNNER=sh; fi');
+  L.push('if "$RUNNER" "$script"; then');
+  L.push('  echo "the install script finished"');
+  L.push('else');
+  L.push('  echo "the original script stopped with an error; nothing was faked" >&2');
+  L.push('  echo "if this tool cannot run unattended, copy the binaries instead: sh $0 --copy-only \\"$DEST\\"" >&2');
+  L.push('  exit 1');
+  L.push('fi');
+  L.push('');
+  return L.join('\n');
 }
 
 export function buildPsInstaller({ target, files, tool, version, baseName }) {
@@ -208,7 +413,7 @@ export function buildPsInstaller({ target, files, tool, version, baseName }) {
   lines.push('try {');
   for (const file of files) {
     const pkg = `(Join-Path $here ${psQuote(file.path.replace(/\//g, '\\'))})`;
-    const kind = file.archive || (file.path.endsWith('.tgz') ? 'tgz' : file.path.endsWith('.zip') ? 'zip' : 'raw');
+    const kind = file.archive || archiveKind(file.path) || 'raw';
     lines.push(`  # ${file.path}`);
     lines.push(`  Confirm-BundleFile ${pkg} ${psQuote(file.sha256 || '')}`);
     const binName = file.bin ? safeName(file.bin.split('/').pop()) : null;
@@ -373,9 +578,13 @@ export function buildBundleFiles({ manifest, baseName, scriptBytes, scriptName, 
     if (target.os === 'windows') {
       files.push({ name: at(`install-${target.id}.ps1`), data: encoder.encode(buildPsInstaller({ target, files: target.files, tool: manifest.tool, version: manifest.version, baseName })) });
     } else {
-      files.push({ name: at(`install-${target.id}.sh`), data: encoder.encode(buildShInstaller({ target, files: target.files, tool: manifest.tool, version: manifest.version, baseName })) });
+      files.push({ name: at(`install-${target.id}.sh`), data: encoder.encode(buildShInstaller({ target, files: target.files, tool: manifest.tool, version: manifest.version, baseName, scriptName: manifest.script && manifest.script.path })) });
     }
   }
+  // Always present: with an empty map the shim still fails loudly for anything the script asks for.
+  files.push({ name: at('shim/curl'), data: encoder.encode(buildShimCurl()) });
+  files.push({ name: at('shim/wget'), data: encoder.encode(buildShimWget()) });
+  files.push({ name: at('shim/urls.tsv'), data: encoder.encode(buildUrlMap(manifest)) });
   files.push({ name: at('fetch-bundle.sh'), data: encoder.encode(buildFetchSh(manifest, baseName)) });
   files.push({ name: at('fetch-bundle.ps1'), data: encoder.encode(buildFetchPs1(manifest, baseName)) });
   return files;

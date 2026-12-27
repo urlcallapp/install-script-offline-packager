@@ -160,7 +160,7 @@ step('manifest checksums match the packaged bytes', () => {
 // Offline install from the unpacked bundle.
 const offlineHome = join(work, 'offline-home');
 mkdirSync(offlineHome, { recursive: true });
-const install = spawnSync('sh', [join(root, 'install-linux-x64.sh')], {
+const install = spawnSync('sh', [join(root, 'install-linux-x64.sh'), '--copy-only'], {
   env: { ...process.env, HOME: offlineHome, PATH: process.env.PATH, http_proxy: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:9' },
   encoding: 'utf8',
   timeout: 120000,
@@ -186,7 +186,7 @@ const victim = join(tamperedRoot, 'packages', 'linux-x64', linuxFile);
 const bytes = readFileSync(victim);
 bytes[Math.floor(bytes.length / 2)] ^= 0xff;
 writeFileSync(victim, bytes);
-const tamperRun = spawnSync('sh', [join(tamperedRoot, 'install-linux-x64.sh')], { env: { ...process.env, HOME: join(work, 'tamper-home') }, encoding: 'utf8', timeout: 60000 });
+const tamperRun = spawnSync('sh', [join(tamperedRoot, 'install-linux-x64.sh'), '--copy-only'], { env: { ...process.env, HOME: join(work, 'tamper-home') }, encoding: 'utf8', timeout: 60000 });
 step('installer rejects a corrupted package', () => {
   ok(tamperRun.status !== 0, 'expected a non-zero exit');
   ok(/checksum mismatch/.test(tamperRun.stderr + tamperRun.stdout), tamperRun.stderr);
@@ -265,7 +265,7 @@ if (!quick) {
   step('completed ZIP contains the package', () => ok(existsSync(join(checkDir, baseName, relPath)), relPath));
   const kitInstallHome = join(work, 'kit-home');
   mkdirSync(kitInstallHome, { recursive: true });
-  const kitInstall = spawnSync('sh', [join(checkDir, baseName, 'install-linux-x64.sh')], { env: { ...process.env, HOME: kitInstallHome }, encoding: 'utf8', timeout: 120000 });
+  const kitInstall = spawnSync('sh', [join(checkDir, baseName, 'install-linux-x64.sh'), '--copy-only'], { env: { ...process.env, HOME: kitInstallHome }, encoding: 'utf8', timeout: 120000 });
   step('installer from the completed ZIP works without a known binary path', () => eq(kitInstall.status, 0, kitInstall.stderr));
   const kitBinary = join(kitInstallHome, '.local', 'bin', 'opencode');
   step('kit installer found and installed the binary', () => ok(existsSync(kitBinary), kitInstall.stdout + kitInstall.stderr));

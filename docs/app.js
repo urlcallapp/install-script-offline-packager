@@ -345,6 +345,7 @@ function bundleContext() {
     targets,
     entries: plan.entries,
     generatedAt: new Date().toISOString(),
+    release: plan.release || null,
   });
   return { plan, targets, tool, baseName, manifest };
 }

@@ -236,7 +236,7 @@ try {
   const installHome = join(work, 'home');
   mkdirSync(installHome, { recursive: true });
   const install = execFileSync('sh', [join(root, 'install-linux-x64.sh')], { env: { ...process.env, HOME: installHome }, encoding: 'utf8' });
-  step('installer from the browser bundle installs', () => ok(install.includes('installed:'), install));
+  step('installer from the browser bundle installs', () => ok(/installed:|copied:/.test(install), install));
   const binary = join(installHome, '.local', 'bin', 'browse');
   step('installed binary exists', () => ok(existsSync(binary), binary));
 

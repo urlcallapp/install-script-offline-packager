@@ -527,9 +527,9 @@ async function githubReleasePlan({ repo, vars, selected, declared, text, client,
   }
   if (!entries.length) {
     notes.push(`Release ${release.tag_name} has no asset matching the selected targets.`);
-    return { appName: repo.repo, declaredTargets: targetList, selectedTargets: chosen, entries: [], notes, version: release.tag_name };
+    return { appName: repo.repo, declaredTargets: targetList, selectedTargets: chosen, entries: [], notes, version: release.tag_name, release: { repo: `${repo.owner}/${repo.repo}`, tag: release.tag_name } };
   }
-  return { appName: repo.repo, declaredTargets: targetList, selectedTargets: chosen, entries, notes, version: release.tag_name };
+  return { appName: repo.repo, declaredTargets: targetList, selectedTargets: chosen, entries, notes, version: release.tag_name, release: { repo: `${repo.owner}/${repo.repo}`, tag: release.tag_name } };
 }
 
 function defaultNet() {
