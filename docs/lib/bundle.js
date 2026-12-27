@@ -485,6 +485,17 @@ function curl {
     }
   }
   if (-not $url) { throw 'offline curl: no URL in arguments' }
+  if ($null -eq $out) {
+    # no -o and no -O: like curl, write the body to stdout
+    $src = Save-OfflineBundleFile $url $null
+    if ($src) { Get-Content -LiteralPath $src -Raw }
+    if ($fmt -and $fmt -match '%\\{url_effective\\}') {
+      $effective = $url
+      if ($script:OfflineEffective.ContainsKey($url)) { $effective = $script:OfflineEffective[$url] }
+      Write-Output $effective
+    }
+    return
+  }
   if ($out -eq '') { $out = ($url -split '\\?')[0].Split('/')[-1] }
   $null = Save-OfflineBundleFile $url $out
   if ($fmt -and $fmt -match '%\\{url_effective\\}') {
@@ -511,6 +522,11 @@ function wget {
     }
   }
   if (-not $url) { throw 'offline wget: no URL in arguments' }
+  if ($null -eq $out) {
+    $src = Save-OfflineBundleFile $url $null
+    if ($src) { Get-Content -LiteralPath $src -Raw }
+    return
+  }
   $null = Save-OfflineBundleFile $url $out
 }
 
