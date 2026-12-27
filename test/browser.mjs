@@ -240,6 +240,28 @@ try {
   const binary = join(installHome, '.local', 'bin', 'browse');
   step('installed binary exists', () => ok(existsSync(binary), binary));
 
+  // a script that pins its own version and lists one URL per platform
+  console.log('browser: terminal-browser (pasted script)');
+  const tbSource = await (await fetch('https://terminal-browser.sh/install')).text();
+  await evaluate(`document.getElementById('paste').value = ${JSON.stringify(tbSource)}; document.getElementById('analyzePaste').click();`);
+  await waitFor(async () => {
+    const text = await evaluate('document.getElementById("status").textContent');
+    return /target\(s\) detected|file\(s\) for/.test(text) ? text : null;
+  }, 60000, 'tb analysis');
+  const tbChips = await evaluate(`[...document.querySelectorAll('.target')].map((el) => el.textContent.trim())`);
+  step('the platform table gives exactly its four targets', () => eq(tbChips, ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64']));
+  const tbVersion = await evaluate('document.getElementById("version").value');
+  step('the pinned version shows up', () => eq(tbVersion, 'v0.19.0'));
+  const tbRows = await waitFor(async () => {
+    const rows = await evaluate(`[...document.querySelectorAll('#plan tbody tr')].map((tr) => ({ target: tr.children[0].textContent, url: tr.children[1].title }))`);
+    return rows.length ? rows : null;
+  }, 30000, 'tb plan');
+  step('a linux-only selection lists one linux file', () => {
+    eq(tbRows.length, 1);
+    ok(tbRows[0].target === 'linux-x64', tbRows[0].target);
+    ok(/linux-x64/.test(tbRows[0].url), tbRows[0].url);
+  });
+
   // a host without CORS is reported, not faked
   console.log('browser: CORS failure is reported');
   await evaluate(`document.getElementById('url').value = 'https://opencode.ai/install'; document.getElementById('analyze').click();`);
