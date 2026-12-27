@@ -340,7 +340,7 @@ export function buildFetchPs1(manifest, baseName) {
   for (const file of files) lines.push(`  ${psQuote(file.path.replace(/\//g, '\\'))},`);
   lines.push(')) { if (-not (Test-Path -LiteralPath (Join-Path $here $f))) { throw "still missing: $f" } }');
   lines.push('if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }');
-  lines.push('Compress-Archive -Path (Join-Path $here "*") -DestinationPath $out -CompressionLevel Optimal');
+  lines.push('Compress-Archive -Path $here -DestinationPath $out -CompressionLevel Optimal');
   lines.push('Write-Host "bundle: $out"');
   lines.push('');
   return lines.join('\n');
@@ -510,9 +510,9 @@ export async function buildMakePs1({ manifest, baseName, scriptBytes, scriptName
     lines.push(`Get-Package ${psQuote(file.path.replace(/\//g, '\\'))} ${psQuote(file.url)} ${psQuote(file.sha256 || '')}`);
   }
   lines.push('if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }');
-  lines.push('Compress-Archive -Path (Join-Path $dir "*") -DestinationPath $out -CompressionLevel Optimal');
+  lines.push('Compress-Archive -Path $dir -DestinationPath $out -CompressionLevel Optimal');
   lines.push('Write-Host "bundle: $out"');
-  lines.push('Write-Host "install on the offline machine: powershell -ExecutionPolicy Bypass -File $dir\install-<target>.ps1"');
+  lines.push('Write-Host "install on the offline machine: powershell -ExecutionPolicy Bypass -File $dir/install-<target>.ps1"');
   lines.push('');
   return lines.join('\n');
 }
