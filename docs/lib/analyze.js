@@ -361,6 +361,17 @@ function githubReleaseFromUrl(url) {
   return { owner: m[1], repo: m[2], tag: m[3], asset: m[4] };
 }
 
+// A .deb or .rpm carries its platform in package-manager spelling (_amd64.deb, .x86_64.rpm) and
+// never says "linux" anywhere, so the usual OS token test misses it.
+export function packageTarget(name) {
+  const lower = String(name).toLowerCase();
+  const m = lower.match(/_([a-z0-9]+)\.deb$/) || lower.match(/\.([a-z0-9_]+)\.rpm$/);
+  if (!m) return null;
+  const arch = ARCH_ALIAS[m[1]];
+  if (!arch) return null;
+  return { id: `linux-${arch}`, os: 'linux', arch, variants: [], raw: name };
+}
+
 export function matchesTarget(name, target) {
   const lower = name.toLowerCase();
   const osTokens = target.os === 'darwin' ? ['darwin', 'macos', 'osx', 'apple'] : [target.os];
@@ -375,8 +386,9 @@ export function matchesTarget(name, target) {
   const otherOs = ['linux', 'darwin', 'windows', 'macos', 'freebsd'].filter(
     (o) => !(target.os === 'darwin' ? o === 'darwin' || o === 'macos' : o === target.os),
   );
-  if (!osTokens.some((t) => lower.includes(t))) return false;
-  if (otherOs.some((t) => lower.includes(t))) return false;
+  const linuxPackage = /\.(deb|rpm)$/.test(lower) && target.os === 'linux';
+  if (!linuxPackage && !osTokens.some((t) => lower.includes(t))) return false;
+  if (!linuxPackage && otherOs.some((t) => lower.includes(t))) return false;
   if (archTokens.length && !archTokens.some((t) => lower.includes(t))) return false;
   for (const variant of target.variants || []) {
     const aliases = variant === 'baseline' ? ['baseline'] : variant === 'musl' ? ['musl'] : [variant];
@@ -483,6 +495,8 @@ async function githubReleasePlan({ repo, vars, selected, declared, text, client,
     }
     const triple = parseTriple(asset.name);
     if (triple && !discovered.has(triple.id)) discovered.set(triple.id, triple);
+    const pkg = packageTarget(asset.name);
+    if (pkg && !discovered.has(pkg.id)) discovered.set(pkg.id, pkg);
   }
   const allTargets = new Map();
   for (const t of declared) allTargets.set(t.id, t);
