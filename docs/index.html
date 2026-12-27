@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install Script Offline Packager</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>Install Script Offline Packager</h1>
+  <p class="sub">A link to an install script goes in, a ZIP you can carry into an offline network comes out.</p>
+</header>
+
+<main>
+  <section class="card">
+    <div class="row">
+      <input id="url" type="url" placeholder="https://example.com/install.sh" spellcheck="false" autocomplete="off" autocapitalize="off">
+      <button id="analyze" class="primary">Analyze</button>
+    </div>
+    <details>
+      <summary>Paste script instead</summary>
+      <textarea id="paste" rows="8" spellcheck="false" placeholder="Script contents"></textarea>
+      <button id="analyzePaste">Analyze pasted script</button>
+    </details>
+    <p id="status" class="status" role="status"></p>
+  </section>
+
+  <section class="card" id="s2" hidden>
+    <h2>Targets</h2>
+    <div id="targets" class="targets"></div>
+    <div class="row" id="versionRow" hidden>
+      <label for="version">Version</label>
+      <input id="version" spellcheck="false" autocomplete="off">
+      <button id="applyVersion">Apply</button>
+    </div>
+    <div id="notes" class="notes"></div>
+  </section>
+
+  <section class="card" id="s3" hidden>
+    <h2>Files</h2>
+    <table id="plan">
+      <thead><tr><th>Target</th><th>File</th><th>Size</th><th>Status</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="row">
+      <button id="build" class="primary">Build ZIP</button>
+      <span id="total" class="muted"></span>
+    </div>
+    <p id="buildStatus" class="status" role="status"></p>
+    <p id="download" class="download" hidden></p>
+  </section>
+</main>
+
+<footer>
+  Files are downloaded and hashed in this browser. Nothing is uploaded anywhere.
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>
