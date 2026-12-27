@@ -35,7 +35,8 @@ function ok(value, what) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const server = spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], { cwd: docsDir, stdio: 'ignore' });
+const BASE = process.env.BASE_URL || `http://127.0.0.1:${PORT}`;
+const server = process.env.BASE_URL ? null : spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1'], { cwd: docsDir, stdio: 'ignore' });
 const chrome = spawn('google-chrome', [
   '--headless=new',
   '--no-sandbox',
@@ -110,15 +111,16 @@ async function evaluate(expression) {
 try {
   await waitFor(async () => {
     try {
-      return (await fetch(`http://127.0.0.1:${PORT}/`)).ok;
+      return (await fetch(`${BASE}/`)).ok;
     } catch {
       return false;
     }
-  }, 15000, 'static server');
+  }, 20000, 'site');
   cdp = await connect();
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
-  await cdp.send('Page.navigate', { url: `http://127.0.0.1:${PORT}/` });
+  console.log(`browser: ${BASE}`);
+  await cdp.send('Page.navigate', { url: `${BASE}/` });
   await waitFor(() => evaluate('document.readyState === "complete" && !!document.getElementById("analyze")'), 20000, 'page load');
 
   // --- real installer 1: opencode install.sh ---------------------------------
@@ -270,7 +272,7 @@ try {
     chrome.kill('SIGKILL');
   } catch {}
   try {
-    server.kill('SIGKILL');
+    server?.kill('SIGKILL');
   } catch {}
 }
 

@@ -105,6 +105,9 @@ async function analyzeFrom(url, pastedText) {
   el.build.disabled = true;
   state.result = null;
   el.download.hidden = true;
+  el.buildStatus.textContent = '';
+  el.buildStatus.className = 'status';
+  el.total.textContent = '';
   try {
     let text = pastedText;
     let finalUrl = url || '';
