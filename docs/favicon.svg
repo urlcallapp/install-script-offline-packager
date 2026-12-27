@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Install Script Offline Packager">
+  <rect width="64" height="64" rx="14" fill="#1f6feb"/>
+  <path d="M32 13v21" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/>
+  <path d="M21 25.5 32 36.5 43 25.5" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M14 43v5a6 6 0 0 0 6 6h24a6 6 0 0 0 6-6v-5" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/>
+</svg>

@@ -195,6 +195,13 @@ try {
   }, 180000, 'build');
   step('build reports a complete bundle', () => ok(/Complete bundle/.test(buildStatus), buildStatus));
 
+  await evaluate('document.getElementById("makeSh").click()');
+  const makeStatus = await waitFor(async () => {
+    const text = await evaluate('document.getElementById("buildStatus").textContent');
+    return /Saved make-/.test(text) ? text : null;
+  }, 60000, 'make script');
+  step('the bundle script is offered', () => ok(/make-browse-.*\.sh/.test(makeStatus), makeStatus));
+
   const downloadName = await evaluate('document.querySelector("#download a")?.getAttribute("download") || ""');
   step('download link is offered', () => ok(/-offline\.zip$/.test(downloadName), downloadName));
 

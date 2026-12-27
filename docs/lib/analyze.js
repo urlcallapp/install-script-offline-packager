@@ -272,11 +272,14 @@ export function findUrlExpressions(rows, vars) {
 const TARGET_RE = /(?:^|[^A-Za-z0-9])((?:linux|darwin|macos|osx|windows|win32|freebsd)(?:[-_](?:x64|x86_64|amd64|arm64|aarch64|armv7|armv6|x86|i686|386|universal))(?:[-_](?:baseline|musl|gnu|static|msvc|vc))*)/gi;
 
 export function normalizeTarget(token) {
-  const parts = token.toLowerCase().split(/[-_]/);
-  const os = OS_ALIAS[parts[0]];
-  const arch = ARCH_ALIAS[parts[1]];
+  const match = String(token)
+    .toLowerCase()
+    .match(/^([a-z]+)[-_](x86_64|aarch64|arm64|x64|amd64|armv7|armv6|i686|x86|386|universal)((?:[-_][a-z0-9]+)*)$/);
+  if (!match) return null;
+  const os = OS_ALIAS[match[1]];
+  const arch = ARCH_ALIAS[match[2]];
   if (!os || !arch) return null;
-  const variants = parts.slice(2).filter((p) => p && !OS_ALIAS[p] && !ARCH_ALIAS[p]);
+  const variants = (match[3] || '').split(/[-_]/).filter(Boolean);
   const id = [os, arch, ...variants].join('-');
   return { id, os, arch, variants, raw: token };
 }
@@ -342,7 +345,7 @@ function githubReleaseFromUrl(url) {
   return { owner: m[1], repo: m[2], tag: m[3], asset: m[4] };
 }
 
-function matchesTarget(name, target) {
+export function matchesTarget(name, target) {
   const lower = name.toLowerCase();
   const osTokens = target.os === 'darwin' ? ['darwin', 'macos', 'osx', 'apple'] : [target.os];
   const archTokens = {
@@ -364,6 +367,58 @@ function matchesTarget(name, target) {
     if (!aliases.some((a) => lower.includes(a))) return false;
   }
   return true;
+}
+
+const VERSION_NAMES = ['VERSION', 'APP_VERSION', 'TOOL_VERSION', 'RELEASE', 'RELEASE_VERSION', 'TAG'];
+
+function declaredVersion(vars) {
+  for (const name of VERSION_NAMES) {
+    const res = vars.resolve(name, { env: {} });
+    if (res.value && /^v?\d+(\.\d+)*/.test(res.value)) return res.value;
+  }
+  return null;
+}
+
+const GENERIC_NAMES = new Set(['cli', 'bin', 'install', 'setup', 'app', 'tool', 'release', 'download', 'package']);
+
+function commonArtifactPrefix(entries) {
+  if (!entries.length) return null;
+  const cleaned = entries.map((entry) =>
+    entry.file
+      .replace(/\.(tar\.gz|tar\.xz|tar\.zst|tgz|zip|gz|xz|zst|exe|msi|deb|rpm|dmg|pkg|appimage)$/i, '')
+      .replace(/\b(linux|darwin|macos|osx|windows|win32|freebsd)\b/gi, ' ')
+      .replace(/\b(x86_64|x86-64|amd64|aarch64|arm64|x64|armv7|armv6|i686|386|x86|universal)\b/gi, ' ')
+      .replace(/\bv?\d+(\.\d+)+[-\w.+]*/gi, ' ')
+      .replace(/\b(baseline|musl|gnu|static|vc|msvc)\b/gi, ' ')
+      .replace(/\s+/g, ' '),
+  );
+  if (!cleaned.length) return null;
+  let prefix = cleaned[0];
+  for (const name of cleaned.slice(1)) {
+    let i = 0;
+    while (i < prefix.length && i < name.length && prefix[i] === name[i]) i++;
+    prefix = prefix.slice(0, i);
+  }
+  const cut = prefix.replace(/[\s._-]+$/, '').replace(/^[\s._-]+/, '');
+  if (cut.length < 3) return null;
+  if (!/^[A-Za-z0-9]/.test(cut)) return null;
+  return cut;
+}
+
+function inferAppName({ vars, entries, url }) {
+  for (const name of ['APP', 'SOURCE_APP', 'APP_NAME', 'TOOL', 'BIN']) {
+    const res = vars.resolve(name, { env: {} });
+    if (res.value && /^[A-Za-z0-9][\w.-]*$/.test(res.value) && !GENERIC_NAMES.has(res.value.toLowerCase())) return res.value;
+  }
+  const prefix = commonArtifactPrefix(entries);
+  if (prefix && !GENERIC_NAMES.has(prefix.toLowerCase())) return prefix;
+  try {
+    const label = new URL(url).hostname.split('.')[0];
+    if (label && !GENERIC_NAMES.has(label.toLowerCase())) return label;
+  } catch {
+    /* no url */
+  }
+  return null;
 }
 
 function defaultNet() {
@@ -465,6 +520,16 @@ export async function resolvePlan({ text, url = '', targets, net, version, app }
 
   // 2. Generic: expand each URL expression per selected target.
   const byUrl = new Map();
+  const assign = (url, entry, target) => {
+    // A URL that names one target belongs only to that target; one that names none is shared.
+    const namedBy = declared.filter((t) => matchesTarget(url, t));
+    if (namedBy.length) {
+      if (!namedBy.some((t) => t.id === target.id)) return; // belongs to a target that is not selected
+      if (!entry.targetIds.includes(target.id)) entry.targetIds.push(target.id);
+      return;
+    }
+    if (!entry.targetIds.includes(target.id)) entry.targetIds.push(target.id);
+  };
   const pendingVersion = new Map();
   for (const target of selected) {
     const env = { os: target.os, arch: target.arch, target: target.id, ...(version ? { version } : {}) };
@@ -510,16 +575,18 @@ export async function resolvePlan({ text, url = '', targets, net, version, app }
       if (!isArtifactUrl(candidate)) continue;
       const existing = byUrl.get(candidate);
       if (existing) {
-        if (!existing.targetIds.includes(target.id)) existing.targetIds.push(target.id);
+        assign(candidate, existing, target);
       } else {
-        byUrl.set(candidate, {
+        const entry = {
           url: candidate,
           file: filenameFromUrl(candidate),
           sha256: null,
           size: null,
-          targetIds: [target.id],
+          targetIds: [],
           source: 'script',
-        });
+        };
+        assign(candidate, entry, target);
+        if (entry.targetIds.length) byUrl.set(candidate, entry);
       }
     }
   }
@@ -531,14 +598,16 @@ export async function resolvePlan({ text, url = '', targets, net, version, app }
   if (pendingVersion.has('npm')) notes.push(`Version taken from the npm registry: ${pendingVersion.get('npm')}`);
   if (pendingVersion.has('github')) notes.push(`Tag taken from the GitHub releases API: ${pendingVersion.get('github')}`);
 
+  const resolvedVersion = version || pendingVersion.get('npm') || pendingVersion.get('github') || declaredVersion(vars);
+  if (!version && resolvedVersion && !pendingVersion.size) notes.push(`Version taken from the script: ${resolvedVersion}`);
   return {
     kind,
-    appName,
+    appName: appName || inferAppName({ vars, entries, url }),
     declaredTargets: declared,
     selectedTargets: selected,
     entries,
     urlExpressions: urlExprs,
     notes,
-    version: version || pendingVersion.get('npm') || pendingVersion.get('github') || null,
+    version: resolvedVersion,
   };
 }

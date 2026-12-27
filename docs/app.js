@@ -2,7 +2,7 @@ import { detectKind, scanLines, detectTargets, resolvePlan, sortTargets } from '
 import { buildZip } from './lib/zip.js';
 import { sha256Hex, humanSize } from './lib/hash.js';
 import { inspectArchive } from './lib/archive.js';
-import { buildManifest, buildBundleFiles, bundleBaseName, safeName, layoutFor } from './lib/bundle.js';
+import { buildManifest, buildBundleFiles, buildMakeSh, buildMakePs1, bundleBaseName, safeName, layoutFor } from './lib/bundle.js';
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -20,6 +20,9 @@ const el = {
   s3: $('s3'),
   planBody: document.querySelector('#plan tbody'),
   build: $('build'),
+  makeRow: $('makeRow'),
+  makeSh: $('makeSh'),
+  makePs1: $('makePs1'),
   total: $('total'),
   buildStatus: $('buildStatus'),
   download: $('download'),
@@ -184,6 +187,7 @@ async function resolve() {
   renderNotes(plan);
   renderPlan();
   el.s3.hidden = plan.entries.length === 0;
+  el.makeRow.hidden = plan.entries.length === 0;
   if (!plan.entries.length) {
     setStatus(el.status, 'No download URLs found. Edit the plan below or paste a script that builds them from literals.', 'error');
   } else {
@@ -299,6 +303,48 @@ async function probeSizes(entries) {
   await Promise.all(workers);
 }
 
+function bundleContext() {
+  const plan = state.plan;
+  const targets = plan.selectedTargets.length ? plan.selectedTargets : plan.declaredTargets;
+  const tool = plan.appName || safeName(state.script.name).replace(/\.[A-Za-z0-9]+$/, '') || 'bundle';
+  const baseName = bundleBaseName(tool, plan.version);
+  const manifest = buildManifest({
+    tool,
+    scriptUrl: state.script.url,
+    scriptName: state.script.name,
+    kind: state.script.kind,
+    version: plan.version,
+    targets,
+    entries: plan.entries,
+    generatedAt: new Date().toISOString(),
+  });
+  return { plan, targets, tool, baseName, manifest };
+}
+
+function offerFile(name, text, type = 'text/plain') {
+  const blob = new Blob([text], { type });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+async function downloadMakeScript(kind) {
+  if (!state.plan || !state.plan.entries.length) return;
+  const { baseName, manifest } = bundleContext();
+  const scriptBytes = new TextEncoder().encode(state.script.text);
+  setStatus(el.buildStatus, 'Building the bundle script…');
+  const text = kind === 'ps1'
+    ? await buildMakePs1({ manifest, baseName, scriptBytes, scriptName: state.script.name, entries: state.plan.entries })
+    : await buildMakeSh({ manifest, baseName, scriptBytes, scriptName: state.script.name, entries: state.plan.entries });
+  offerFile(`make-${baseName}.${kind}`, text);
+  setStatus(el.buildStatus, `Saved make-${baseName}.${kind}. Run it in an empty folder: it downloads the packages, verifies them, and writes ${baseName}-offline.zip.`, 'ok');
+}
+
 async function buildBundle() {
   const plan = state.plan;
   if (!plan || state.building) return;
@@ -340,19 +386,7 @@ async function buildBundle() {
 
   const included = plan.entries.filter((e) => e.status === 'included').length;
   const missing = plan.entries.length - included;
-  const targets = plan.selectedTargets.length ? plan.selectedTargets : plan.declaredTargets;
-  const tool = plan.appName || safeName(state.script.name).replace(/\.[A-Za-z0-9]+$/, '') || 'bundle';
-  const baseName = bundleBaseName(tool, plan.version);
-  const manifest = buildManifest({
-    tool,
-    scriptUrl: state.script.url,
-    scriptName: state.script.name,
-    kind: state.script.kind,
-    version: plan.version,
-    targets,
-    entries: plan.entries,
-    generatedAt: new Date().toISOString(),
-  });
+  const { baseName, manifest } = bundleContext();
   setStatus(el.buildStatus, 'Writing ZIP…');
   const files = buildBundleFiles({
     manifest,
@@ -413,3 +447,5 @@ el.applyVersion.addEventListener('click', async () => {
   await resolve();
 });
 el.build.addEventListener('click', buildBundle);
+el.makeSh.addEventListener('click', () => downloadMakeScript('sh'));
+el.makePs1.addEventListener('click', () => downloadMakeScript('ps1'));

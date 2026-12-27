@@ -13,7 +13,7 @@ import { detectKind, scanLines, detectTargets, resolvePlan } from '../docs/lib/a
 import { zipBytes } from '../docs/lib/zip.js';
 import { sha256Hex, humanSize } from '../docs/lib/hash.js';
 import { inspectArchive } from '../docs/lib/archive.js';
-import { buildManifest, buildBundleFiles, bundleBaseName } from '../docs/lib/bundle.js';
+import { buildManifest, buildBundleFiles, buildMakeSh, bundleBaseName } from '../docs/lib/bundle.js';
 
 const quick = process.argv.includes('--quick');
 const work = mkdtempSync(join(tmpdir(), 'packager-e2e-'));

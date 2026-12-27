@@ -1,6 +1,8 @@
 // Assembles the offline bundle: manifest, README, per-target installers, and the per-OS
 // fetch scripts that complete the bundle when the browser cannot download a file.
 
+import { zipBytes } from './zip.js';
+
 export function safeName(name, fallback = 'download') {
   const base = String(name || '').split('/').pop() || fallback;
   return base.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 120) || fallback;
@@ -367,4 +369,150 @@ export function buildBundleFiles({ manifest, baseName, scriptBytes, scriptName, 
   files.push({ name: at('fetch-bundle.sh'), data: encoder.encode(buildFetchSh(manifest, baseName)) });
   files.push({ name: at('fetch-bundle.ps1'), data: encoder.encode(buildFetchPs1(manifest, baseName)) });
   return files;
+}
+
+function base64Lines(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  const b64 = typeof btoa === 'function' ? btoa(binary) : Buffer.from(bytes).toString('base64');
+  return b64.replace(/(.{76})/g, '$1\n');
+}
+
+// One script that builds the whole bundle: it carries the bundle skeleton inside itself,
+// downloads the packages, verifies every checksum and writes <name>-offline.zip.
+export async function buildMakeSh({ manifest, baseName, scriptBytes, scriptName, entries }) {
+  const skeletonManifest = {
+    ...manifest,
+    targets: manifest.targets.map((t) => ({ ...t, files: t.files.map((f) => ({ ...f, status: 'included', error: null })) })),
+  };
+  const kit = buildBundleFiles({
+    manifest: skeletonManifest,
+    baseName,
+    scriptBytes,
+    scriptName,
+    entries: entries.map((e) => ({ ...e, status: 'missing', bytes: null })),
+  });
+  const kitZip = await zipBytes(kit);
+  const files = allFiles(manifest);
+  const lines = [];
+  lines.push('#!/bin/sh');
+  lines.push(`# Builds the ${baseName} offline bundle next to this script.`);
+  lines.push('# 1. unpacks the bundle skeleton it carries, 2. downloads every package,');
+  lines.push('# 3. verifies each SHA-256, 4. writes ' + baseName + '-offline.zip');
+  lines.push('# Requires curl or wget, and one of unzip / python3 / tar.');
+  lines.push('set -eu');
+  lines.push('HERE=$(cd "$(dirname "$0")" && pwd)');
+  lines.push(`DIR="$HERE/${baseName}"`);
+  lines.push(`OUT="$HERE/${baseName}-offline.zip"`);
+  lines.push('KIT="$HERE/.kit.zip"');
+  lines.push('if [ -e "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then');
+  lines.push('  echo "already exists: $DIR (move it away to rebuild)" >&2; exit 1');
+  lines.push('fi');
+  lines.push('mkdir -p "$DIR"');
+  lines.push('echo "unpacking the bundle skeleton"');
+  lines.push("awk '/^__PAYLOAD__$/{f=1;next}/^__END__$/{f=0}f' \"$0\" | \\");
+  lines.push('  { base64 --decode 2>/dev/null || base64 -D 2>/dev/null || openssl base64 -d -A; } > "$KIT"');
+  lines.push('if command -v unzip >/dev/null 2>&1; then unzip -q -o "$KIT" -d "$HERE"');
+  lines.push('elif command -v python3 >/dev/null 2>&1; then python3 -m zipfile -e "$KIT" "$HERE"');
+  lines.push('else tar -xf "$KIT" -C "$HERE"; fi');
+  lines.push('rm -f "$KIT"');
+  lines.push('sha256_of() {');
+  lines.push('  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d" " -f1');
+  lines.push('  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d" " -f1');
+  lines.push('  else echo ""; fi');
+  lines.push('}');
+  lines.push('fetch_file() {');
+  lines.push('  _url="$1"; _out="$2"');
+  lines.push('  if command -v curl >/dev/null 2>&1; then curl -fL --retry 3 --retry-delay 2 -o "$_out" "$_url"');
+  lines.push('  elif command -v wget >/dev/null 2>&1; then wget -O "$_out" "$_url"');
+  lines.push('  else echo "curl or wget is required" >&2; exit 1; fi');
+  lines.push('}');
+  lines.push('get() {');
+  lines.push('  _path="$1"; _url="$2"; _want="$3"');
+  lines.push('  _dest="$DIR/$_path"');
+  lines.push('  mkdir -p "$(dirname "$_dest")"');
+  lines.push('  echo "fetching $_path"');
+  lines.push('  fetch_file "$_url" "$_dest.part"');
+  lines.push('  mv "$_dest.part" "$_dest"');
+  lines.push('  _got=$(sha256_of "$_dest")');
+  lines.push('  if [ -n "$_want" ] && [ -n "$_got" ] && [ "$_got" != "$_want" ]; then');
+  lines.push('    echo "checksum mismatch: $_path" >&2; exit 1');
+  lines.push('  fi');
+  lines.push('}');
+  for (const file of files) {
+    lines.push(`get ${shQuote(file.path)} ${shQuote(file.url)} ${shQuote(file.sha256 || '')}`);
+  }
+  lines.push('rm -f "$OUT"');
+  lines.push('name=$(basename "$DIR")');
+  lines.push('if command -v zip >/dev/null 2>&1; then');
+  lines.push('  (cd "$HERE" && zip -qr "$OUT" "$name")');
+  lines.push('elif command -v python3 >/dev/null 2>&1; then');
+  lines.push('  (cd "$HERE" && python3 -m zipfile -c "$OUT" "$name")');
+  lines.push('else');
+  lines.push('  echo "zip or python3 is required to write the archive" >&2; exit 1');
+  lines.push('fi');
+  lines.push('echo "bundle: $OUT"');
+  lines.push('echo "install on the offline machine: sh $name/install-<target>.sh"');
+  lines.push('');
+  lines.push('exit 0');
+  lines.push('__PAYLOAD__');
+  for (const line of base64Lines(kitZip).split('\n')) if (line) lines.push(line);
+  lines.push('__END__');
+  lines.push('');
+  return lines.join('\n');
+}
+
+export async function buildMakePs1({ manifest, baseName, scriptBytes, scriptName, entries }) {
+  const skeletonManifest = {
+    ...manifest,
+    targets: manifest.targets.map((t) => ({ ...t, files: t.files.map((f) => ({ ...f, status: 'included', error: null })) })),
+  };
+  const kit = buildBundleFiles({
+    manifest: skeletonManifest,
+    baseName,
+    scriptBytes,
+    scriptName,
+    entries: entries.map((e) => ({ ...e, status: 'missing', bytes: null })),
+  });
+  const kitZip = await zipBytes(kit);
+  const files = allFiles(manifest);
+  const lines = [];
+  lines.push(`# Builds the ${baseName} offline bundle next to this script on Windows.`);
+  lines.push('# 1. unpacks the bundle skeleton it carries, 2. downloads every package,');
+  lines.push('# 3. verifies each SHA-256, 4. writes ' + baseName + '-offline.zip');
+  lines.push('$ErrorActionPreference = "Stop"');
+  lines.push('$ProgressPreference = "SilentlyContinue"');
+  lines.push('$here = Split-Path -Parent $MyInvocation.MyCommand.Path');
+  lines.push(`$dir = Join-Path $here "${baseName}"`);
+  lines.push(`$out = Join-Path $here "${baseName}-offline.zip"`);
+  lines.push('if ((Test-Path -LiteralPath $dir) -and (Get-ChildItem -LiteralPath $dir -Force | Select-Object -First 1)) {');
+  lines.push('  throw "already exists: $dir (move it away to rebuild)"');
+  lines.push('}');
+  lines.push('New-Item -ItemType Directory -Force -Path $dir | Out-Null');
+  lines.push('$kit = Join-Path $here ".kit.zip"');
+  lines.push('$payload = @\'');
+  for (const line of base64Lines(kitZip).split('\n')) if (line) lines.push(line);
+  lines.push("'@");
+  lines.push('[IO.File]::WriteAllBytes($kit, [Convert]::FromBase64String($payload))');
+  lines.push('Write-Host "unpacking the bundle skeleton"');
+  lines.push('Expand-Archive -LiteralPath $kit -DestinationPath $here -Force');
+  lines.push('Remove-Item -LiteralPath $kit -Force');
+  lines.push('function Get-Sha256($path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLower() }');
+  lines.push('function Get-Package($rel, $url, $want) {');
+  lines.push('  $dest = Join-Path $dir $rel');
+  lines.push('  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null');
+  lines.push('  Write-Host "fetching $rel"');
+  lines.push('  Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$dest.part"');
+  lines.push('  Move-Item -LiteralPath "$dest.part" -Destination $dest -Force');
+  lines.push('  if ($want -and (Get-Sha256 $dest) -ne $want.ToLower()) { throw "checksum mismatch: $rel" }');
+  lines.push('}');
+  for (const file of files) {
+    lines.push(`Get-Package ${psQuote(file.path.replace(/\//g, '\\'))} ${psQuote(file.url)} ${psQuote(file.sha256 || '')}`);
+  }
+  lines.push('if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }');
+  lines.push('Compress-Archive -Path (Join-Path $dir "*") -DestinationPath $out -CompressionLevel Optimal');
+  lines.push('Write-Host "bundle: $out"');
+  lines.push('Write-Host "install on the offline machine: powershell -ExecutionPolicy Bypass -File $dir\install-<target>.ps1"');
+  lines.push('');
+  return lines.join('\n');
 }
